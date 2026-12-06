@@ -19,7 +19,9 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/runtime"
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
 	"github.com/Azure/azure-sdk-for-go/sdk/data/azcosmos"
+	serviceErrors "github.com/tink3rlabs/magic/errors"
 	"github.com/tink3rlabs/magic/logger"
+	"github.com/tink3rlabs/magic/storage/search/lucene"
 )
 
 type CosmosDBAdapter struct {
@@ -626,28 +628,69 @@ func (s *CosmosDBAdapter) ListContext(ctx context.Context, dest any, sortKey str
 		return "", fmt.Errorf("failed to list: %w", err)
 	}
 
-	return s.executePaginatedQuery(ctx, dest, sortKey, sortDirection, limit, cursor, filter, params...)
+	paramIndex := 1
+	where, whereParams, err := s.buildFilter(filter, &paramIndex)
+	if err != nil {
+		return "", err
+	}
+	return s.executePaginatedQuery(ctx, dest, sortKey, sortDirection, limit, cursor, where, whereParams, params...)
 }
 
 func (s *CosmosDBAdapter) Search(dest any, sortKey string, query string, limit int, cursor string, params ...map[string]any) (string, error) {
 	return s.SearchContext(context.Background(), dest, sortKey, query, limit, cursor, params...)
 }
 
+// SearchContext returns a page of the items in dest's container that match the
+// Lucene query. An empty query matches every item. dest must be a pointer to a
+// slice of structs when query is not empty: the struct's json tags define the
+// fields the query can reference.
 func (s *CosmosDBAdapter) SearchContext(ctx context.Context, dest any, sortKey string, query string, limit int, cursor string, params ...map[string]any) (string, error) {
-	// Note: The Search method in CosmosDB is designed for full-text search scenarios
-	// For CosmosDB, full-text search requires Azure Cognitive Search integration
-	// This implementation treats Search as List with no filter
-	// For custom queries, use the Query method instead
-
-	// Extract sort direction from params
-	paramMap := extractParams(params...)
-	sortDirection, err := extractSortDirection(paramMap)
+	sortDirection, err := extractSortDirection(extractParams(params...))
 	if err != nil {
 		return "", fmt.Errorf("failed to search: %w", err)
 	}
 
-	// Use executePaginatedQuery with empty filter (the query parameter is ignored for CosmosDB)
-	return s.executePaginatedQuery(ctx, dest, sortKey, sortDirection, limit, cursor, map[string]any{}, params...)
+	var where string
+	var whereParams []azcosmos.QueryParameter
+	if strings.TrimSpace(query) != "" {
+		model, err := cosmosSearchModel(dest)
+		if err != nil {
+			return "", err
+		}
+		parser, err := lucene.NewParser(model)
+		if err != nil {
+			return "", err
+		}
+		where, whereParams, err = parser.ParseToCosmosSQL(query)
+		if err != nil {
+			// Every error from parsing and rendering comes from the query text, so
+			// report it as a client error.
+			slog.Error("Filter parsing failed", "error", err)
+			return "", &serviceErrors.BadRequest{Message: err.Error()}
+		}
+		// The condition can be a top-level OR, which would otherwise bind
+		// looser than the AND that joins it to the partition key condition.
+		where = "(" + where + ")"
+	}
+
+	return s.executePaginatedQuery(ctx, dest, sortKey, sortDirection, limit, cursor, where, whereParams, params...)
+}
+
+// cosmosSearchModel returns a zero value of the struct dest holds, for the
+// parser to read the searchable fields from.
+func cosmosSearchModel(dest any) (any, error) {
+	t := reflect.TypeOf(dest)
+	if t == nil || t.Kind() != reflect.Pointer || t.Elem().Kind() != reflect.Slice {
+		return nil, fmt.Errorf("search destination must be a pointer to a slice of structs, got %T", dest)
+	}
+	elem := t.Elem().Elem()
+	for elem.Kind() == reflect.Pointer {
+		elem = elem.Elem()
+	}
+	if elem.Kind() != reflect.Struct {
+		return nil, fmt.Errorf("search destination must be a pointer to a slice of structs, got %T", dest)
+	}
+	return reflect.New(elem).Elem().Interface(), nil
 }
 
 func (s *CosmosDBAdapter) Count(dest any, filter map[string]any, params ...map[string]any) (int64, error) {
@@ -831,7 +874,8 @@ func (s *CosmosDBAdapter) executePaginatedQuery(
 	sortDirection SortingDirection,
 	limit int,
 	cursor string,
-	filter map[string]any,
+	where string,
+	whereParams []azcosmos.QueryParameter,
 	params ...map[string]any,
 ) (string, error) {
 	if err := validateSortKey(sortKey); err != nil {
@@ -849,22 +893,13 @@ func (s *CosmosDBAdapter) executePaginatedQuery(
 
 	// Build base query
 	query := "SELECT * FROM c"
-	queryParams := []azcosmos.QueryParameter{}
-	paramIndex := 1
+	queryParams := append([]azcosmos.QueryParameter{}, whereParams...)
+	paramIndex := len(whereParams) + 1
 
 	// Build WHERE conditions
 	conditions := []string{}
-
-	// Add filter conditions if provided
-	if len(filter) > 0 {
-		filterClause, filterParams, err := s.buildFilter(filter, &paramIndex)
-		if err != nil {
-			return "", err
-		}
-		if filterClause != "" {
-			conditions = append(conditions, filterClause)
-			queryParams = append(queryParams, filterParams...)
-		}
+	if where != "" {
+		conditions = append(conditions, where)
 	}
 
 	// Add partition key condition if provided in params

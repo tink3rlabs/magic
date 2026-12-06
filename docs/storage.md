@@ -270,7 +270,7 @@ The value is case-insensitive (`"asc"` and `"ASC"` are equivalent). Anything oth
 - **`List(dest, sortKey, filter, limit, cursor, params...)`** — `filter` is a `map[string]any` of exact equalities. Multiple keys are ANDed. A slice value matches any of its elements on DynamoDB and CosmosDB.
 - **`Search(dest, sortKey, query, limit, cursor, params...)`** — `query` is a Lucene query string. See [Search (Lucene)](./lucene.md).
 
-For an HTTP `GET /tasks?filter=...` endpoint, pass the raw `filter` query string straight to `Search`. magic handles validation, error reporting, and parameterization. On DynamoDB, `Search` reports those errors as `*errors.BadRequest`; invalid `List` filter keys do not, because the filter map is built by the service, not by the user.
+For an HTTP `GET /tasks?filter=...` endpoint, pass the raw `filter` query string straight to `Search`. magic handles validation, error reporting, and parameterization. On DynamoDB and CosmosDB, `Search` reports those errors as `*errors.BadRequest`; invalid `List` filter keys do not, because the filter map is built by the service, not by the user.
 
 ### Count
 
@@ -346,4 +346,4 @@ next, err := adapter.Query(&rules,
 - **SQLite** — no `pg_trgm`, so fuzzy Lucene search is unsupported (returns an explanatory error). Use wildcards instead.
 - **MySQL** — fuzzy search uses `SOUNDEX`, which ignores the distance hint (`~2`) and works only on ASCII pronunciations.
 - **DynamoDB** — the Lucene compiler targets PartiQL; fuzzy search is not supported. Equality, comparisons, ranges, `value*` and `*value*` wildcards (rendered as `begins_with`/`contains`), and boolean composition work. Ends-with (`*value`) and `?` wildcards return an error. See [Search (Lucene)](./lucene.md#dynamodb).
-- **CosmosDB** — see [`storage/cosmosdb.go`](https://github.com/tink3rlabs/magic/blob/main/storage/cosmosdb.go) for the supported subset and partition-key handling.
+- **CosmosDB** — the Lucene compiler targets Cosmos DB for NoSQL; fuzzy search is not supported. Equality, comparisons, ranges, case-insensitive wildcards (including ends-with and `?`), array containment and boolean composition work. `Search` with a query needs `dest` to be a pointer to a slice of structs. Without `pk_field`/`pk_value` a search fans out to every partition. See [Search (Lucene)](./lucene.md#cosmosdb).

@@ -1,6 +1,6 @@
 # Search (Lucene)
 
-You expose a single `filter=` query parameter on every list endpoint. The value is a [Lucene query string](https://lucene.apache.org/core/2_9_4/queryparsersyntax.html) that magic compiles to safe, parameterized SQL or DynamoDB PartiQL. No string-concatenated values anywhere — wildcards and JSON path keys are validated and parameterized.
+You expose a single `filter=` query parameter on every list endpoint. The value is a [Lucene query string](https://lucene.apache.org/core/2_9_4/queryparsersyntax.html) that magic compiles to safe, parameterized SQL, DynamoDB PartiQL or CosmosDB SQL. No string-concatenated values anywhere — wildcards and JSON path keys are validated and parameterized.
 
 ## The two-line setup
 
@@ -27,7 +27,7 @@ The same parser drives the storage adapter's `Search` method, so most code never
 | Map / struct (JSONB)               | no                | Reachable via `field.subfield` syntax (see [JSON paths](#json-sub-fields)). |
 | Slice / array (`text[]`, JSON array) | no              | Multi-valued; `field:value` means containment (see [Array fields](#array-multi-valued-fields)). |
 
-Field names in the query are the JSON tag, not the Go field name. The generated SQL uses the column GORM reads: a field tagged `json:"amount" gorm:"column:total_amount"` is queried as `amount:100` and rendered as `"total_amount" = ?`. Fields GORM never reads from a column (`gorm:"-"`, `gorm:"-:all"`) are rejected as unknown fields by `ParseToSQL`; `ParseToDynamoDBPartiQL` ignores GORM tags.
+Field names in the query are the JSON tag, not the Go field name. The generated SQL uses the column GORM reads: a field tagged `json:"amount" gorm:"column:total_amount"` is queried as `amount:100` and rendered as `"total_amount" = ?`. Fields GORM never reads from a column (`gorm:"-"`, `gorm:"-:all"`) are rejected as unknown fields by `ParseToSQL`; `ParseToDynamoDBPartiQL` and `ParseToCosmosSQL` ignore GORM tags.
 
 ## Operators
 
@@ -313,7 +313,7 @@ if err != nil {
 }
 ```
 
-Exceeding any limit produces a wrapped error from `parser.ParseToSQL` / `parser.ParseToDynamoDBPartiQL`. Callers should map these to HTTP 400.
+Exceeding any limit produces a wrapped error from `parser.ParseToSQL` / `parser.ParseToDynamoDBPartiQL` / `parser.ParseToCosmosSQL`. Callers should map these to HTTP 400.
 
 ## Errors
 
@@ -363,6 +363,45 @@ Wildcards work on string fields only, and only in the two forms PartiQL can expr
 `DynamoDBAdapter.Search` returns every parse error, including an unknown field, as `*errors.BadRequest`, so handlers can map it to HTTP 400 without checking for `*lucene.InvalidFieldError`.
 
 [Array fields](#array-multi-valued-fields) render as `contains(tags, ?)`, one per value, so `tags:(a OR b)` becomes `(contains(tags, ?) OR contains(tags, ?))` and `NOT tags:a` becomes `NOT (contains(tags, ?))`. Wildcards, ordering operators (`>`, `<`, `>=`, `<=`) and ranges on an array field are rejected with a parse error naming the field: PartiQL's `contains()` tests element membership rather than substrings, and a list attribute has no ordering.
+
+## CosmosDB
+
+```go title="handler.go"
+cond, params, err := parser.ParseToCosmosSQL("status:received AND amount:>100")
+// cond:   `(c["status"] = @q1) AND (c["amount"] > @q2)`
+// params: []azcosmos.QueryParameter{{Name: "@q1", Value: "received"}, {Name: "@q2", Value: int64(100)}}
+```
+
+The result is the condition of a Cosmos DB for NoSQL query whose documents are aliased as `c` (`SELECT * FROM c WHERE …`). Parameters are named `@q1`, `@q2`, …, so they never collide with the adapter's own `@paramN` filter and partition key parameters. Field names are written as bracket accessors, so names that are Cosmos keywords, such as `value` or `order`, still work.
+
+| Query | Cosmos SQL |
+|-------|------------|
+| `status:received` | `c["status"] = @q1` |
+| `amount:>100` | `c["amount"] > @q1` (also `>=`, `<`, `<=`) |
+| `amount:[100 TO 500]` | `(c["amount"] >= @q1 AND c["amount"] <= @q2)` |
+| `amount:{100 TO 500}` | `(c["amount"] > @q1 AND c["amount"] < @q2)` |
+| `status:(a OR b)` | `(c["status"] = @q1 OR c["status"] = @q2)` |
+| `field:null` | `(NOT IS_DEFINED(c["field"]) OR IS_NULL(c["field"]))` |
+| `field:*` | `(IS_DEFINED(c["field"]) AND NOT IS_NULL(c["field"]))` |
+| `name:foo*` | `STARTSWITH(c["name"], @q1, true)` |
+| `name:*foo` | `ENDSWITH(c["name"], @q1, true)` |
+| `name:*foo*` | `CONTAINS(c["name"], @q1, true)` |
+| `name:f?o*` | `RegexMatch(c["name"], @q1, "is")` with the anchored, escaped pattern `^f.o.*$` |
+| `NOT status:closed` | `IIF(c["status"] = @q1, false, true)` |
+| `labels.team:core` | `c["labels"]["team"] = @q1` |
+| `tags:golang` | `ARRAY_CONTAINS(c["tags"], @q1)` |
+| `tags:go*` | `EXISTS(SELECT VALUE t FROM t IN c["tags"] WHERE STARTSWITH(t, @q1, true))` |
+
+Cosmos compares strictly by type, so values are bound as the JSON type the field is stored as: numbers for integer, unsigned and float fields, booleans for `bool`, and strings for everything else, including `time.Time`. A value that doesn't fit the field, such as `amount:abc` on an `int`, is a parse error.
+
+Wildcards are case-insensitive, as on the SQL adapter, and work on string fields and string arrays. Fuzzy search (`~`) and boosts (`^`) return a parse error.
+
+A null check matches both an explicit `null` and a missing property, the same documents SQL's `IS NULL` finds. Negation uses `IIF` rather than `NOT`: a comparison against a missing property is undefined in Cosmos, and `NOT undefined` drops the document, so `-status:closed` would otherwise skip every document without a `status`.
+
+`CosmosDBAdapter.Search` returns every parse error as `*errors.BadRequest`, and ANDs the condition with the partition key condition when `pk_field` and `pk_value` are passed. Two cost notes:
+
+- Without a partition key the query fans out to every partition. `CONTAINS`, `ENDSWITH`, `RegexMatch` and negations can't use the index efficiently, so an implicit search (`foo`, which becomes `*foo*` on every string field) scans the container.
+- Sorting on one property while filtering on another can need a [composite index](https://learn.microsoft.com/azure/cosmos-db/index-policy#composite-indexes) in the container's indexing policy.
 
 ## Full operator reference
 

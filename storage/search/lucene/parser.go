@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/data/azcosmos"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	lucene "github.com/grindlemire/go-lucene"
 	"github.com/grindlemire/go-lucene/pkg/lucene/expr"
@@ -353,6 +354,22 @@ func (p *Parser) ParseToDynamoDBPartiQL(query string) (string, []types.Attribute
 	}
 
 	return partiql, attrs, nil
+}
+
+// ParseToCosmosSQL parses a Lucene query and converts it to the condition of a
+// Cosmos DB for NoSQL query whose documents are aliased as c, with @q1, @q2,
+// ... parameters. Creates a CosmosDB driver on-demand for rendering.
+func (p *Parser) ParseToCosmosSQL(query string) (string, []azcosmos.QueryParameter, error) {
+	e, err := p.parseQueryCommon(query, "CosmosDB SQL")
+	if err != nil {
+		return "", nil, err
+	}
+
+	driver, err := NewCosmosDBDriver(p.Fields)
+	if err != nil {
+		return "", nil, err
+	}
+	return driver.RenderCosmosSQL(e)
 }
 
 func (p *Parser) validateQuery(query string) error {

@@ -894,7 +894,6 @@ func (s *CosmosDBAdapter) executePaginatedQuery(
 	// Build base query
 	query := "SELECT * FROM c"
 	queryParams := append([]azcosmos.QueryParameter{}, whereParams...)
-	paramIndex := len(whereParams) + 1
 
 	// Build WHERE conditions
 	conditions := []string{}
@@ -912,13 +911,12 @@ func (s *CosmosDBAdapter) executePaginatedQuery(
 		if err != nil {
 			return "", err
 		}
-		paramName := fmt.Sprintf("@param%d", paramIndex)
+		paramName := fmt.Sprintf("@param%d", len(queryParams)+1)
 		conditions = append(conditions, fmt.Sprintf("%s = %s", pkRef, paramName))
 		queryParams = append(queryParams, azcosmos.QueryParameter{
 			Name:  paramName,
 			Value: pk,
 		})
-		paramIndex++
 	}
 
 	// Add WHERE clause if we have conditions

@@ -356,7 +356,7 @@ The DynamoDB driver is intentionally narrower than the SQL driver — PartiQL ha
 | `field:*` | `"field" IS NOT MISSING` |
 | `labels.team:core` | `"labels"."team" = ?` |
 
-Values are bound as the attribute type the field is stored as: `N` for integer, unsigned and float fields, `BOOL` for booleans, and `S` for everything else, including `time.Time`. A value that doesn't fit the field, such as `amount:abc` on an `int`, is a parse error.
+Values are bound as the attribute type the field is stored as: `N` for integer, unsigned and float fields, `BOOL` for booleans, and `S` for everything else, including `time.Time`. A value that doesn't fit the field, such as `amount:abc` on an `int`, is a parse error. This applies to sub-fields too: `meta.count:5` binds an `N` when `meta` is a struct with an `int` field `count`, or a `map[string]int`. A key under `map[string]any` has no type in the model, so it binds as `S`.
 
 Wildcards work on string fields only, and only in the two forms PartiQL can express. Ends-with (`*foo`), a wildcard inside the value (`fo*o`) and the single-character wildcard `?` return a parse error rather than matching the wrong items. `time.Time` is stored as a string attribute, but a wildcard on it is still rejected; use a range instead (`created_at:[2026-01-01 TO 2026-02-01]`).
 
@@ -392,7 +392,7 @@ The result is the condition of a Cosmos DB for NoSQL query whose documents are a
 | `tags:golang` | `ARRAY_CONTAINS(c["tags"], @q1)` |
 | `tags:go*` | `EXISTS(SELECT VALUE t FROM t IN c["tags"] WHERE STARTSWITH(t, @q1, true))` |
 
-Cosmos compares strictly by type, so values are bound as the JSON type the field is stored as: numbers for integer, unsigned and float fields, booleans for `bool`, and strings for everything else, including `time.Time`. A value that doesn't fit the field, such as `amount:abc` on an `int`, is a parse error.
+Cosmos compares strictly by type, so values are bound as the JSON type the field is stored as: numbers for integer, unsigned and float fields, booleans for `bool`, and strings for everything else, including `time.Time`. A value that doesn't fit the field, such as `amount:abc` on an `int`, is a parse error. Sub-fields follow the same rule: `meta.count:5` binds the number 5 when `meta` is a struct with an `int` field `count`, or a `map[string]int`. A key under `map[string]any` has no type in the model, so it binds as a string.
 
 Wildcards are case-insensitive, as on the SQL adapter, and work on string fields and string arrays. Fuzzy search (`~`) and boosts (`^`) return a parse error.
 

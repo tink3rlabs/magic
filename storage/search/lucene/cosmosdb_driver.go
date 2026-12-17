@@ -301,15 +301,16 @@ func (d *CosmosDBDriver) renderRange(name string, right any) (string, []any, err
 }
 
 // scalarParam converts raw into the JSON type the field is stored as. Cosmos
-// compares strictly by type, so "5" never equals 5. A field that isn't in the
-// model, such as a nested path, is bound as a string, and so is time.Time,
-// which encoding/json writes as an RFC 3339 string.
+// compares strictly by type, so "5" never equals 5. A path whose type the
+// model doesn't pin down, such as a key under map[string]any, is bound as a
+// string, and so is time.Time, which encoding/json writes as an RFC 3339
+// string.
 func (d *CosmosDBDriver) scalarParam(name, raw string) (any, error) {
-	info, known := d.fields[name]
+	fieldType, known := fieldPathType(d.fields, name)
 	if !known {
 		return raw, nil
 	}
-	elem, err := normalizeScalarValue(name, info.Type, raw)
+	elem, err := normalizeScalarValue(name, fieldType, raw)
 	if err != nil {
 		return nil, err
 	}
@@ -328,7 +329,7 @@ func (d *CosmosDBDriver) renderWildcard(name string, right any) (string, []any, 
 	if arrayType, isArray := d.arrayType(name); isArray {
 		return renderCosmosArrayWildcard(name, ref, arrayType, pattern)
 	}
-	if info, known := d.fields[name]; known && derefType(info.Type).Kind() != reflect.String {
+	if fieldType, known := fieldPathType(d.fields, name); known && derefType(fieldType).Kind() != reflect.String {
 		return "", nil, fmt.Errorf("wildcard matching is not supported on non-string field '%s'", name)
 	}
 	return cosmosStringMatch(ref, pattern)

@@ -303,14 +303,15 @@ func rangeBound(bound any) (raw string, open bool, err error) {
 
 // scalarParam converts raw into the attribute type the field is stored as:
 // N for numeric fields, BOOL for booleans and S for everything else,
-// including time.Time, which the SDK marshals as an RFC 3339 string. A field
-// that isn't in the model, such as a nested path, is bound as S.
+// including time.Time, which the SDK marshals as an RFC 3339 string. A path
+// whose type the model doesn't pin down, such as a key under map[string]any,
+// is bound as S.
 func (d *DynamoDBPartiQLDriver) scalarParam(name, raw string) (types.AttributeValue, error) {
-	info, known := d.fields[name]
+	fieldType, known := fieldPathType(d.fields, name)
 	if !known {
 		return &types.AttributeValueMemberS{Value: raw}, nil
 	}
-	elem, err := normalizeScalarValue(name, info.Type, raw)
+	elem, err := normalizeScalarValue(name, fieldType, raw)
 	if err != nil {
 		return nil, err
 	}
@@ -468,7 +469,7 @@ func (d *DynamoDBPartiQLDriver) RenderPartiQL(e *expr.Expression) (string, []typ
 // single-character wildcard ?) is an error rather than a query that matches
 // the wrong items.
 func (d *DynamoDBPartiQLDriver) renderScalarWildcard(name string, right any) (string, []any, error) {
-	if info, known := d.fields[name]; known && derefType(info.Type).Kind() != reflect.String {
+	if fieldType, known := fieldPathType(d.fields, name); known && derefType(fieldType).Kind() != reflect.String {
 		return "", nil, fmt.Errorf("wildcard matching is not supported on non-string field '%s'", name)
 	}
 	ref, err := quotePartiQLPath(name)

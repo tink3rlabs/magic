@@ -228,6 +228,68 @@ func isArrayField(t reflect.Type) bool {
 	return t.Elem().Kind() != reflect.Uint8
 }
 
+// fieldPathType returns the Go type a field path refers to: the field's own
+// type for a plain name, and for a dotted path such as meta.count the type
+// reached by following struct fields by json tag and map values by the map's
+// value type. ok is false when the path can't be resolved to a concrete type,
+// such as a key under map[string]any, and the caller treats the value as text.
+func fieldPathType(fields map[string]FieldInfo, name string) (t reflect.Type, ok bool) {
+	segments := strings.Split(name, ".")
+	info, known := fields[segments[0]]
+	if !known || info.Type == nil {
+		return nil, false
+	}
+	t = info.Type
+	for _, segment := range segments[1:] {
+		for t.Kind() == reflect.Pointer {
+			t = t.Elem()
+		}
+		switch t.Kind() {
+		case reflect.Struct:
+			field, found := jsonStructField(t, segment)
+			if !found {
+				return nil, false
+			}
+			t = field.Type
+		case reflect.Map:
+			if t.Key().Kind() != reflect.String {
+				return nil, false
+			}
+			t = t.Elem()
+		default:
+			return nil, false
+		}
+	}
+	if t.Kind() == reflect.Interface {
+		return nil, false
+	}
+	return t, true
+}
+
+// jsonStructField finds the exported field of struct type t that
+// encoding/json writes under name: its json tag name, or its Go name when it
+// has no tag name.
+func jsonStructField(t reflect.Type, name string) (reflect.StructField, bool) {
+	for i := 0; i < t.NumField(); i++ {
+		field := t.Field(i)
+		if !field.IsExported() {
+			continue
+		}
+		tag := field.Tag.Get("json")
+		if tag == "-" {
+			continue
+		}
+		tagName, _, _ := strings.Cut(tag, ",")
+		if tagName == "" {
+			tagName = field.Name
+		}
+		if tagName == name {
+			return field, true
+		}
+	}
+	return reflect.StructField{}, false
+}
+
 // Precompiled regex for performance - matches Lucene operators and special syntax
 var (
 	// Matches field:value pattern (including JSONB like labels.category:value)

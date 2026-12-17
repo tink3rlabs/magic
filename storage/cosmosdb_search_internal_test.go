@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -166,6 +167,54 @@ func TestCosmosDBSearchRejectsInvalidSortDirection(t *testing.T) {
 	params := map[string]any{SortDirectionKey: "sideways"}
 	if _, err := s.SearchContext(context.Background(), &page, "id", "name:alpha", 10, "", params); err == nil {
 		t.Fatal("SearchContext with an invalid sort direction returned no error")
+	}
+	if len(sent) != 0 {
+		t.Fatalf("sent %d queries; want none", len(sent))
+	}
+}
+
+func cosmosSearchWords(n int) string {
+	words := make([]string, n)
+	for i := range words {
+		words[i] = fmt.Sprintf("w%d", i)
+	}
+	return strings.Join(words, " ")
+}
+
+// A search without a partition key runs on every partition, so it gets a
+// lower term limit than the parser's default.
+func TestCosmosDBSearchLimitsTermsAcrossPartitions(t *testing.T) {
+	var sent []cosmosSentQuery
+	s := newCosmosSearchAdapter(t, `[]`, &sent)
+	var page []cosmosSampleItem
+
+	if _, err := s.SearchContext(context.Background(), &page, "id", cosmosSearchWords(cosmosCrossPartitionMaxTerms), 10, ""); err != nil {
+		t.Fatalf("search at the limit: %v", err)
+	}
+
+	_, err := s.SearchContext(context.Background(), &page, "id", cosmosSearchWords(cosmosCrossPartitionMaxTerms+1), 10, "")
+	var badRequest *serviceErrors.BadRequest
+	if !errors.As(err, &badRequest) || !strings.Contains(err.Error(), "terms exceeds maximum") {
+		t.Fatalf("search over the limit error = %v (%T); want a term limit *errors.BadRequest", err, err)
+	}
+	if len(sent) != 1 {
+		t.Fatalf("sent %d queries; want only the one at the limit", len(sent))
+	}
+
+	// A partition-scoped search keeps the parser's default limit.
+	if _, err := s.SearchContext(context.Background(), &page, "id", cosmosSearchWords(cosmosCrossPartitionMaxTerms+1), 10, "", cosmosCountPartition); err != nil {
+		t.Fatalf("partition-scoped search over the cross-partition limit: %v", err)
+	}
+}
+
+func TestCosmosDBSearchRejectsIncompletePartitionKey(t *testing.T) {
+	var sent []cosmosSentQuery
+	s := newCosmosSearchAdapter(t, `[]`, &sent)
+
+	var page []cosmosSampleItem
+	_, err := s.SearchContext(context.Background(), &page, "id", "name:alpha", 10, "", map[string]any{"pk_field": "pk"})
+	if err == nil || !strings.Contains(err.Error(), "pk_value") {
+		t.Fatalf("err = %v; want a missing pk_value error", err)
 	}
 	if len(sent) != 0 {
 		t.Fatalf("sent %d queries; want none", len(sent))

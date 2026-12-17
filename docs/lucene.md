@@ -400,7 +400,7 @@ A null check matches both an explicit `null` and a missing property, the same do
 
 `CosmosDBAdapter.Search` returns every parse error as `*errors.BadRequest`, and ANDs the condition with the partition key condition when `pk_field` and `pk_value` are passed. Two cost notes:
 
-- Without a partition key the query fans out to every partition. `CONTAINS`, `ENDSWITH`, `RegexMatch` and negations can't use the index efficiently, so an implicit search (`foo`, which becomes `*foo*` on every string field) scans the container.
+- Without a partition key the query fans out to every partition. `CONTAINS`, `ENDSWITH`, `RegexMatch` and negations can't use the index efficiently, so an implicit search (`foo`, which becomes `*foo*` on every string field) scans the container. To bound that cost, a search without `pk_field`/`pk_value` may have at most 20 terms instead of the parser's default 100; a larger query is a `*errors.BadRequest`. The limit counts the terms as written, before implicit search expands each bare word across the string fields.
 - Sorting on one property while filtering on another can need a [composite index](https://learn.microsoft.com/azure/cosmos-db/index-policy#composite-indexes) in the container's indexing policy.
 
 ## Full operator reference

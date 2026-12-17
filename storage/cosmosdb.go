@@ -640,12 +640,21 @@ func (s *CosmosDBAdapter) Search(dest any, sortKey string, query string, limit i
 	return s.SearchContext(context.Background(), dest, sortKey, query, limit, cursor, params...)
 }
 
+// cosmosCrossPartitionMaxTerms caps the terms in a search that has no
+// partition key. Such a query runs on every partition and its CONTAINS and
+// RegexMatch conditions can't use the index, so each term is billed against
+// every document, and a large query can throttle the container for every
+// other caller.
+const cosmosCrossPartitionMaxTerms = 20
+
 // SearchContext returns a page of the items in dest's container that match the
 // Lucene query. An empty query matches every item. dest must be a pointer to a
 // slice of structs when query is not empty: the struct's json tags define the
-// fields the query can reference.
+// fields the query can reference. Without pk_field and pk_value, a query may
+// have at most cosmosCrossPartitionMaxTerms terms.
 func (s *CosmosDBAdapter) SearchContext(ctx context.Context, dest any, sortKey string, query string, limit int, cursor string, params ...map[string]any) (string, error) {
-	sortDirection, err := extractSortDirection(extractParams(params...))
+	paramMap := extractParams(params...)
+	sortDirection, err := extractSortDirection(paramMap)
 	if err != nil {
 		return "", fmt.Errorf("failed to search: %w", err)
 	}
@@ -657,7 +666,15 @@ func (s *CosmosDBAdapter) SearchContext(ctx context.Context, dest any, sortKey s
 		if err != nil {
 			return "", err
 		}
-		parser, err := lucene.NewParser(model)
+		pk, err := s.buildPartitionKey(paramMap)
+		if err != nil {
+			return "", fmt.Errorf("failed to build partition key: %v", err)
+		}
+		var config *lucene.ParserConfig
+		if pk == "" {
+			config = &lucene.ParserConfig{MaxTerms: cosmosCrossPartitionMaxTerms}
+		}
+		parser, err := lucene.NewParser(model, config)
 		if err != nil {
 			return "", err
 		}

@@ -203,7 +203,7 @@ func (d *CosmosDBDriver) renderGroupedLeaf(name string, v any) (string, []any, e
 // arrayType returns the field's type when name is a multi-valued field or
 // sub-field.
 func (d *CosmosDBDriver) arrayType(name string) (reflect.Type, bool) {
-	fieldType, known := fieldPathType(d.fields, name)
+	fieldType, known := fieldPathType(d.fields, name, jsonStringOption)
 	if !known || !isArrayField(fieldType) {
 		return nil, false
 	}
@@ -307,7 +307,7 @@ func (d *CosmosDBDriver) renderRange(name string, right any) (string, []any, err
 // string, and so is time.Time, which encoding/json writes as an RFC 3339
 // string.
 func (d *CosmosDBDriver) scalarParam(name, raw string) (any, error) {
-	fieldType, known := fieldPathType(d.fields, name)
+	fieldType, known := fieldPathType(d.fields, name, jsonStringOption)
 	if !known {
 		return raw, nil
 	}
@@ -344,7 +344,7 @@ func (d *CosmosDBDriver) renderWildcard(name string, right any) (string, []any, 
 	if isMatchAll(pattern) {
 		return cosmosIsNotNull(ref), nil, nil
 	}
-	if fieldType, known := fieldPathType(d.fields, name); known && derefType(fieldType).Kind() != reflect.String {
+	if fieldType, known := fieldPathType(d.fields, name, jsonStringOption); known && derefType(fieldType).Kind() != reflect.String {
 		return "", nil, fmt.Errorf("wildcard matching is not supported on non-string field '%s'", name)
 	}
 	return cosmosStringMatch(ref, pattern)

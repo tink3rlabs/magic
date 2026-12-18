@@ -3,9 +3,11 @@ package lucene
 import (
 	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/feature/dynamodb/attributevalue"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 )
 
@@ -34,6 +36,23 @@ type pathModel struct {
 	Encoded  int               `json:"encoded,string"`
 	Strs     pathStringOptions `json:"strs"`
 	Total    int               `json:"total"`
+	Enabled  bool              `json:"enabled,string"`
+	Diamond  pathDiamond       `json:"diamond"`
+}
+
+type pathLeaf struct {
+	X int `json:"x"`
+}
+
+type pathLeft struct{ pathLeaf }
+
+type pathRight struct{ pathLeaf }
+
+// pathDiamond embeds pathLeaf twice at the same depth, so encoding/json
+// drops x as ambiguous.
+type pathDiamond struct {
+	pathLeft
+	pathRight
 }
 
 type pathBase struct {
@@ -74,6 +93,7 @@ type pathStringOptions struct {
 	Flag    *bool   `json:"flag,string"`
 	Name    string  `json:"name,string"`
 	Plain   int     `json:"plain,omitempty"`
+	Double  **int   `json:"double,string"` //nolint:staticcheck // encoders disagree on ",string" here; the test pins both
 	Float32 float32 `json:"float32"`
 	Floats  []float32
 }
@@ -107,14 +127,18 @@ func TestFieldPathType(t *testing.T) {
 		{"embedded.clash", nil, false},
 		{"embedded.deep", reflect.TypeOf(pathDeep{}), true},
 		{"embedded.pathBase", nil, false},
+		{"diamond.x", nil, false},
 
-		// ",string" fields are stored as JSON strings.
+		// encoding/json stores ",string" numbers and booleans as strings,
+		// behind at most one pointer.
 		{"encoded", reflect.TypeOf(""), true},
+		{"enabled", reflect.TypeOf(""), true},
 		{"strs.count", reflect.TypeOf(""), true},
 		{"strs.ratio", reflect.TypeOf(""), true},
 		{"strs.flag", reflect.TypeOf(""), true},
 		{"strs.name", reflect.TypeOf(""), true},
 		{"strs.plain", reflect.TypeOf(0), true},
+		{"strs.double", reflect.TypeOf((**int)(nil)), true},
 		// encoding/json never writes these under the given name.
 		{"meta.Hidden", nil, false},
 		{"meta.private", nil, false},
@@ -129,9 +153,57 @@ func TestFieldPathType(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.path, func(t *testing.T) {
-			got, ok := fieldPathType(p.fieldMap, tt.path)
+			got, ok := fieldPathType(p.fieldMap, tt.path, jsonStringOption)
 			if ok != tt.wantOK || got != tt.want {
 				t.Errorf("fieldPathType(%q) = %v, %v; want %v, %v", tt.path, got, ok, tt.want, tt.wantOK)
+			}
+		})
+	}
+}
+
+// Each backend's ",string" rule must agree with the encoder that writes its
+// documents: encoding/json for Cosmos, attributevalue for DynamoDB.
+func TestStringOptionRulesMatchEncoders(t *testing.T) {
+	p, err := NewParser(pathModel{})
+	if err != nil {
+		t.Fatalf("NewParser: %v", err)
+	}
+	flag, five := true, 5
+	fivePtr := &five
+	var ratio float32 = 0.5
+	strs := pathStringOptions{Count: 1, Ratio: ratio, Flag: &flag, Name: "n", Plain: 2, Double: &fivePtr, Float32: 0.1}
+	model := pathModel{Encoded: 3, Enabled: true, Strs: strs}
+
+	b, err := json.Marshal(model)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(b, &doc); err != nil {
+		t.Fatalf("json.Unmarshal: %v", err)
+	}
+	item, err := attributevalue.MarshalMapWithOptions(model, func(o *attributevalue.EncoderOptions) { o.TagKey = "json" })
+	if err != nil {
+		t.Fatalf("attributevalue.MarshalMap: %v", err)
+	}
+
+	for _, path := range []string{"encoded", "enabled", "strs.count", "strs.ratio", "strs.flag", "strs.plain", "strs.double", "strs.float32"} {
+		t.Run(path, func(t *testing.T) {
+			jsonValue, dynamoValue := any(doc), types.AttributeValue(&types.AttributeValueMemberM{Value: item})
+			for _, segment := range strings.Split(path, ".") {
+				jsonValue = jsonValue.(map[string]any)[segment]
+				dynamoValue = dynamoValue.(*types.AttributeValueMemberM).Value[segment]
+			}
+			_, jsonString := jsonValue.(string)
+			_, dynamoString := dynamoValue.(*types.AttributeValueMemberS)
+
+			got, _ := fieldPathType(p.fieldMap, path, jsonStringOption)
+			if (got == reflect.TypeOf("")) != jsonString {
+				t.Errorf("JSON rule resolves %s to %v; encoding/json wrote %#v", path, got, jsonValue)
+			}
+			got, _ = fieldPathType(p.fieldMap, path, dynamoDBStringOption)
+			if (got == reflect.TypeOf("")) != dynamoString {
+				t.Errorf("DynamoDB rule resolves %s to %v; attributevalue wrote %T", path, got, dynamoValue)
 			}
 		})
 	}
@@ -169,6 +241,14 @@ func TestJSONStructFieldMatchesEncodingJSON(t *testing.T) {
 			t.Errorf("jsonStructField(%q) kind = %v; want %v (written as %#v)", name, field.Type.Kind(), wantKind, value)
 		}
 	}
+
+	b, err = json.Marshal(pathDiamond{pathLeft{pathLeaf{X: 1}}, pathRight{pathLeaf{X: 2}}})
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	if field, found := jsonStructField(reflect.TypeOf(pathDiamond{}), "x"); found || string(b) != "{}" {
+		t.Errorf("diamond: jsonStructField found %v (%v); encoding/json wrote %s", found, field.Type, b)
+	}
 }
 
 // Cosmos compares strictly by type, so a typed sub-field bound as a string
@@ -201,6 +281,8 @@ func TestCosmosDBDriver_TypedSubFields(t *testing.T) {
 		{"strs.count:5", `c["strs"]["count"] = @q1`, []any{"5"}},
 		{"strs.flag:true", `c["strs"]["flag"] = @q1`, []any{"true"}},
 		{"strs.plain:5", `c["strs"]["plain"] = @q1`, []any{int64(5)}},
+		{"strs.double:5", `c["strs"]["double"] = @q1`, []any{int64(5)}},
+		{"enabled:true", `c["enabled"] = @q1`, []any{"true"}},
 		{"strs.float32:0.1", `c["strs"]["float32"] = @q1`, []any{float32(0.1)}},
 		{"strs.Floats:0.1", `ARRAY_CONTAINS(c["strs"]["Floats"], @q1)`, []any{float32(0.1)}},
 		{"meta.tags:golang", `ARRAY_CONTAINS(c["meta"]["tags"], @q1)`, []any{"golang"}},
@@ -223,7 +305,7 @@ func TestCosmosDBDriver_TypedSubFields(t *testing.T) {
 		})
 	}
 
-	for _, query := range []string{"meta.count:abc", "meta.active:maybe", "limits.cpu:x", "meta.count:5*", "meta.seen:2024*", "total:5*", "meta.tags:>5", "embedded.count:abc"} {
+	for _, query := range []string{"meta.count:abc", "meta.active:maybe", "limits.cpu:x", "meta.count:5*", "meta.seen:2024*", "total:5*", "meta.tags:>5", "embedded.count:abc", "strs.double:abc"} {
 		t.Run(query, func(t *testing.T) {
 			if sql, _, err := p.ParseToCosmosSQL(query); err == nil {
 				t.Fatalf("ParseToCosmosSQL(%q) = %q; want an error", query, sql)
@@ -263,6 +345,10 @@ func TestDynamoDBDriver_TypedSubFields(t *testing.T) {
 		{"encoded:5", `"encoded" = ?`, []types.AttributeValue{s("5")}},
 		{"strs.count:5", `"strs"."count" = ?`, []types.AttributeValue{s("5")}},
 		{"strs.plain:5", `"strs"."plain" = ?`, []types.AttributeValue{n("5")}},
+		{"strs.double:5", `"strs"."double" = ?`, []types.AttributeValue{s("5")}},
+		{"enabled:true", `"enabled" = ?`, []types.AttributeValue{b(true)}},
+		{"strs.flag:true", `"strs"."flag" = ?`, []types.AttributeValue{b(true)}},
+		{"meta.tags:*", `"meta"."tags" IS NOT MISSING`, []types.AttributeValue{}},
 		{"meta.tags:golang", `contains("meta"."tags", ?)`, []types.AttributeValue{s("golang")}},
 		{"meta.tags:(go OR rust)", `(contains("meta"."tags", ?) OR contains("meta"."tags", ?))`, []types.AttributeValue{s("go"), s("rust")}},
 		{"meta.count:*", `"meta"."count" IS NOT MISSING`, []types.AttributeValue{}},

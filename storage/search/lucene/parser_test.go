@@ -1290,6 +1290,31 @@ func TestCountTerms(t *testing.T) {
 			query: "name:AND",
 			want:  1,
 		},
+		{
+			name:  "commas and semicolons separate terms",
+			query: "name:a,name:b;name:c, name:d",
+			want:  4,
+		},
+		{
+			name:  "commas inside a phrase stay in it",
+			query: `name:"a, b; c"`,
+			want:  1,
+		},
+		{
+			name:  "multibyte letters are not separators",
+			query: "name:ĠĠĠĠĠ name:\u00a0x",
+			want:  2,
+		},
+		{
+			name:  "single-quoted phrase is one term",
+			query: "name:'rock and roll' email:x",
+			want:  2,
+		},
+		{
+			name:  "a quote inside a word starts a phrase",
+			query: `name:o'brien x' y`,
+			want:  3,
+		},
 	}
 
 	for _, tt := range tests {

@@ -113,7 +113,16 @@ func (d *DynamoDBPartiQLDriver) renderNode(e *expr.Expression) (string, []any, e
 		}
 	case expr.Wild, expr.Like:
 		if isArray {
-			return "", nil, errArrayWildcardUnsupported(name)
+			// field:* asks whether the array is present, which PartiQL can
+			// answer without matching elements.
+			if !isMatchAll(wildcardPattern(e.Right)) {
+				return "", nil, errArrayWildcardUnsupported(name)
+			}
+			safe, err := arrayAttributeRef(name)
+			if err != nil {
+				return "", nil, err
+			}
+			return fmt.Sprintf("%s IS NOT MISSING", safe), nil, nil
 		}
 		if name != "" {
 			return d.renderScalarWildcard(name, e.Right)
@@ -307,7 +316,7 @@ func rangeBound(bound any) (raw string, open bool, err error) {
 // whose type the model doesn't pin down, such as a key under map[string]any,
 // is bound as S.
 func (d *DynamoDBPartiQLDriver) scalarParam(name, raw string) (types.AttributeValue, error) {
-	fieldType, known := fieldPathType(d.fields, name)
+	fieldType, known := fieldPathType(d.fields, name, dynamoDBStringOption)
 	if !known {
 		return &types.AttributeValueMemberS{Value: raw}, nil
 	}
@@ -427,7 +436,7 @@ func (d *DynamoDBPartiQLDriver) resolveArrayField(in any) (string, reflect.Type,
 	if !ok || raw == "" {
 		return "", nil, false
 	}
-	fieldType, known := fieldPathType(d.fields, raw)
+	fieldType, known := fieldPathType(d.fields, raw, dynamoDBStringOption)
 	if !known || !isArrayField(fieldType) {
 		return raw, nil, false
 	}
@@ -493,7 +502,7 @@ func (d *DynamoDBPartiQLDriver) renderScalarWildcard(name string, right any) (st
 	if isMatchAll(pattern) {
 		return fmt.Sprintf("%s IS NOT MISSING", ref), nil, nil
 	}
-	if fieldType, known := fieldPathType(d.fields, name); known && derefType(fieldType).Kind() != reflect.String {
+	if fieldType, known := fieldPathType(d.fields, name, dynamoDBStringOption); known && derefType(fieldType).Kind() != reflect.String {
 		return "", nil, fmt.Errorf("wildcard matching is not supported on non-string field '%s'", name)
 	}
 	if strings.Contains(pattern, "?") {

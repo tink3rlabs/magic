@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"regexp"
 	"strings"
+	"unicode"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/data/azcosmos"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
@@ -36,6 +37,7 @@ type FieldInfo struct {
 	NoColumn       bool         // No SQL column backs the field (gorm:"-"); excluded from SQL queries only
 	Type           reflect.Type // For validation only
 	ImplicitSearch bool         // Whether this field is included in unfielded/implicit queries
+	StringEncoded  bool         // json ",string" option: encoding/json writes the number or boolean as a string
 }
 
 // Parser provides Lucene query parsing with security limits.
@@ -136,10 +138,7 @@ func extractFields(model any) ([]FieldInfo, error) {
 			continue
 		}
 
-		// Strip options from json tag (e.g., "name,omitempty" -> "name")
-		if commaIdx := strings.Index(jsonTag, ","); commaIdx != -1 {
-			jsonTag = jsonTag[:commaIdx]
-		}
+		jsonTag, jsonOptions, _ := strings.Cut(jsonTag, ",")
 
 		gormTag := schema.ParseTagSetting(field.Tag.Get("gorm"), ";")
 		ignore := strings.ToLower(strings.TrimSpace(gormTag["-"]))
@@ -153,6 +152,7 @@ func extractFields(model any) ([]FieldInfo, error) {
 			NoColumn:       ignore == "-" || ignore == "all",
 			Type:           field.Type,
 			ImplicitSearch: implicitSearch,
+			StringEncoded:  isStringEncoded(field.Type, jsonOptions),
 		})
 	}
 
@@ -233,6 +233,9 @@ func isArrayField(t reflect.Type) bool {
 // reached by following struct fields by json tag and map values by the map's
 // value type. ok is false when the path can't be resolved to a concrete type,
 // such as a key under map[string]any, and the caller treats the value as text.
+//
+// A field encoding/json writes as a string because of the ",string" option
+// resolves to string, since that is how it is stored.
 func fieldPathType(fields map[string]FieldInfo, name string) (t reflect.Type, ok bool) {
 	segments := strings.Split(name, ".")
 	info, known := fields[segments[0]]
@@ -240,6 +243,7 @@ func fieldPathType(fields map[string]FieldInfo, name string) (t reflect.Type, ok
 		return nil, false
 	}
 	t = info.Type
+	stringEncoded := info.StringEncoded
 	for _, segment := range segments[1:] {
 		for t.Kind() == reflect.Pointer {
 			t = t.Elem()
@@ -251,11 +255,14 @@ func fieldPathType(fields map[string]FieldInfo, name string) (t reflect.Type, ok
 				return nil, false
 			}
 			t = field.Type
+			_, options, _ := strings.Cut(field.Tag.Get("json"), ",")
+			stringEncoded = isStringEncoded(t, options)
 		case reflect.Map:
 			if t.Key().Kind() != reflect.String {
 				return nil, false
 			}
 			t = t.Elem()
+			stringEncoded = false
 		default:
 			return nil, false
 		}
@@ -263,29 +270,110 @@ func fieldPathType(fields map[string]FieldInfo, name string) (t reflect.Type, ok
 	if t.Kind() == reflect.Interface {
 		return nil, false
 	}
+	if stringEncoded {
+		return reflect.TypeOf(""), true
+	}
 	return t, true
 }
 
-// jsonStructField finds the exported field of struct type t that
-// encoding/json writes under name: its json tag name, or its Go name when it
-// has no tag name.
+// isStringEncoded reports whether a field with json tag options is written as
+// a JSON string by the ",string" option, which encoding/json applies only to
+// numbers and booleans (a string field would be quoted twice, and still be a
+// string).
+func isStringEncoded(t reflect.Type, options string) bool {
+	hasOption := false
+	for option := range strings.SplitSeq(options, ",") {
+		if option == "string" {
+			hasOption = true
+		}
+	}
+	if !hasOption {
+		return false
+	}
+	for t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	switch t.Kind() {
+	case reflect.Bool,
+		reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64,
+		reflect.Float32, reflect.Float64:
+		return true
+	}
+	return false
+}
+
+// jsonStructField finds the field of struct type t that encoding/json writes
+// under name, following its encoding rules: a field is named by its json tag
+// or, with no tag name, its Go name; the exported fields of an untagged
+// embedded struct, or pointer to one, are promoted even when the embedded type
+// is unexported; and a shallower field hides deeper ones. Two candidates at the
+// same depth leave the name unresolved, unless exactly one of them is tagged,
+// since encoding/json writes neither of them in that case.
 func jsonStructField(t reflect.Type, name string) (reflect.StructField, bool) {
-	for i := 0; i < t.NumField(); i++ {
-		field := t.Field(i)
-		if !field.IsExported() {
-			continue
+	level := []reflect.Type{t}
+	visited := map[reflect.Type]bool{}
+	for len(level) > 0 {
+		var matches []reflect.StructField
+		var next []reflect.Type
+		for _, st := range level {
+			if visited[st] {
+				continue
+			}
+			visited[st] = true
+			for i := 0; i < st.NumField(); i++ {
+				field := st.Field(i)
+				tag := field.Tag.Get("json")
+				if tag == "-" {
+					continue
+				}
+				tagName, _, _ := strings.Cut(tag, ",")
+				if field.Anonymous && tagName == "" {
+					embedded := field.Type
+					if embedded.Kind() == reflect.Pointer {
+						embedded = embedded.Elem()
+					}
+					if embedded.Kind() == reflect.Struct {
+						next = append(next, embedded)
+						continue
+					}
+				}
+				if !field.IsExported() {
+					continue
+				}
+				if tagName == "" {
+					tagName = field.Name
+				}
+				if tagName == name {
+					matches = append(matches, field)
+				}
+			}
 		}
-		tag := field.Tag.Get("json")
-		if tag == "-" {
-			continue
-		}
-		tagName, _, _ := strings.Cut(tag, ",")
-		if tagName == "" {
-			tagName = field.Name
-		}
-		if tagName == name {
+		if field, ok := dominantJSONField(matches); ok {
 			return field, true
 		}
+		if len(matches) > 0 {
+			return reflect.StructField{}, false
+		}
+		level = next
+	}
+	return reflect.StructField{}, false
+}
+
+// dominantJSONField picks the field encoding/json writes among same-depth
+// candidates for one name: the only one, or the only tagged one.
+func dominantJSONField(matches []reflect.StructField) (reflect.StructField, bool) {
+	if len(matches) == 1 {
+		return matches[0], true
+	}
+	var tagged []reflect.StructField
+	for _, field := range matches {
+		if tagName, _, _ := strings.Cut(field.Tag.Get("json"), ","); tagName != "" {
+			tagged = append(tagged, field)
+		}
+	}
+	if len(tagged) == 1 {
+		return tagged[0], true
 	}
 	return reflect.StructField{}, false
 }
@@ -492,107 +580,67 @@ func calculateNestingDepth(query string) int {
 	return maxDepth
 }
 
-// countTerms counts search terms in a query.
-// Terms include field:value pairs, implicit terms, and quoted phrases.
-// Operators (AND, OR, NOT) and parentheses are excluded.
+// countTerms counts the search terms in a query: field:value pairs, bare
+// words, quoted phrases, ranges, and each value in a grouped list such as
+// field:(a OR b). Boolean operators, prefixes and parentheses are not terms.
+//
+// Any whitespace separates terms, as it does for go-lucene, so a query can't
+// get past MaxTerms by joining its clauses with tabs or newlines.
 func countTerms(query string) int {
-	if query == "" {
-		return 0
-	}
-
 	terms := 0
-	inQuotes := false
-	inRange := false
-	currentTerm := false
+	var token strings.Builder
+	inQuotes, inRange := false, false
+
+	flush := func() {
+		if t := token.String(); t != "" && !isBooleanOperatorToken(t) {
+			terms++
+		}
+		token.Reset()
+	}
 
 	for i := 0; i < len(query); i++ {
 		c := query[i]
-
-		if c == '\\' && i+1 < len(query) {
+		switch {
+		case c == '\\' && i+1 < len(query):
+			token.WriteByte(c)
+			token.WriteByte(query[i+1])
 			i++
-			currentTerm = true
-			continue
-		}
-
-		if c == '"' {
-			if !inQuotes {
-				if currentTerm {
-					terms++
-				}
-				currentTerm = true
-			} else {
-				if currentTerm {
-					terms++
-					currentTerm = false
-				}
-			}
+		case c == '"':
 			inQuotes = !inQuotes
-			continue
-		}
-
-		if !inQuotes {
-			if c == '[' || c == '{' {
-				inRange = true
-				if currentTerm {
-					terms++
-					currentTerm = false
-				}
-				continue
+			token.WriteByte(c)
+		case inQuotes:
+			token.WriteByte(c)
+		case c == '[' || c == '{':
+			inRange = true
+			token.WriteByte(c)
+		case c == ']' || c == '}':
+			inRange = false
+			token.WriteByte(c)
+		case inRange:
+			token.WriteByte(c)
+		case c == '(':
+			// A field name or prefix opening a group ("field:(", "-(") is not a
+			// term itself; the values inside are.
+			if t := token.String(); t == "+" || t == "-" || t == "!" || strings.HasSuffix(t, ":") {
+				token.Reset()
+			} else {
+				flush()
 			}
-			if c == ']' || c == '}' {
-				inRange = false
-				if currentTerm {
-					terms++
-					currentTerm = false
-				}
-				continue
-			}
+		case c == ')' || unicode.IsSpace(rune(c)):
+			flush()
+		default:
+			token.WriteByte(c)
 		}
-
-		if c == ' ' && !inQuotes && !inRange {
-			if currentTerm {
-				terms++
-				currentTerm = false
-			}
-			continue
-		}
-
-		if !inQuotes && !inRange && (c == '(' || c == ')') {
-			if currentTerm {
-				terms++
-				currentTerm = false
-			}
-			continue
-		}
-
-		if !inQuotes && !inRange && currentTerm {
-			remaining := query[i:]
-			if strings.HasPrefix(remaining, "AND ") || strings.HasPrefix(remaining, "OR ") ||
-				strings.HasPrefix(remaining, "NOT ") || strings.HasPrefix(remaining, "and ") ||
-				strings.HasPrefix(remaining, "or ") || strings.HasPrefix(remaining, "not ") {
-				terms++
-				currentTerm = false
-				if len(remaining) >= 3 && (remaining[0] == 'A' || remaining[0] == 'a') {
-					i += 3
-					continue
-				}
-				if len(remaining) >= 3 && (remaining[0] == 'N' || remaining[0] == 'n') {
-					i += 3
-					continue
-				}
-				i += 2
-				continue
-			}
-		}
-
-		currentTerm = true
 	}
-
-	if currentTerm {
-		terms++
-	}
+	flush()
 
 	return terms
+}
+
+// isBooleanOperatorToken reports whether a whitespace-separated token is a
+// boolean operator. go-lucene accepts AND, OR and NOT in any case.
+func isBooleanOperatorToken(token string) bool {
+	return strings.EqualFold(token, "AND") || strings.EqualFold(token, "OR") || strings.EqualFold(token, "NOT")
 }
 
 // ValidateFields returns InvalidFieldError if the query references non-existent fields.

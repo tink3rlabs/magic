@@ -200,13 +200,14 @@ func (d *CosmosDBDriver) renderGroupedLeaf(name string, v any) (string, []any, e
 	return "", nil, fmt.Errorf("unsupported operator %s in grouped values for field '%s'", e.Op, name)
 }
 
-// arrayType returns the field's type when name is a known multi-valued field.
+// arrayType returns the field's type when name is a multi-valued field or
+// sub-field.
 func (d *CosmosDBDriver) arrayType(name string) (reflect.Type, bool) {
-	info, known := d.fields[name]
-	if !known || !isArrayField(info.Type) {
+	fieldType, known := fieldPathType(d.fields, name)
+	if !known || !isArrayField(fieldType) {
 		return nil, false
 	}
-	return info.Type, true
+	return fieldType, true
 }
 
 // renderComparison renders =, >, >=, < or <= on a field. On an array field
@@ -234,7 +235,7 @@ func (d *CosmosDBDriver) renderComparison(name string, op expr.Operator, right a
 		if err != nil {
 			return "", nil, err
 		}
-		return fmt.Sprintf("ARRAY_CONTAINS(%s, ?)", ref), []any{elem.Val}, nil
+		return fmt.Sprintf("ARRAY_CONTAINS(%s, ?)", ref), []any{cosmosParamValue(elem)}, nil
 	}
 
 	param, err := d.scalarParam(name, extractLiteralValue(right))
@@ -314,7 +315,17 @@ func (d *CosmosDBDriver) scalarParam(name, raw string) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return elem.Val, nil
+	return cosmosParamValue(elem), nil
+}
+
+// cosmosParamValue returns the value to bind for a validated value. A float32
+// field is bound as float32: encoding/json writes it with 32-bit precision
+// (0.1), and the widened float64 (0.10000000149011612) would never equal it.
+func cosmosParamValue(v elemValue) any {
+	if f, ok := v.Val.(float64); ok && v.Kind == reflect.Float32 {
+		return float32(f)
+	}
+	return v.Val
 }
 
 // renderWildcard renders a wildcard match. Matching is case-insensitive, as
@@ -328,6 +339,10 @@ func (d *CosmosDBDriver) renderWildcard(name string, right any) (string, []any, 
 
 	if arrayType, isArray := d.arrayType(name); isArray {
 		return renderCosmosArrayWildcard(name, ref, arrayType, pattern)
+	}
+	// field:* asks whether the field has a value, which any type can answer.
+	if isMatchAll(pattern) {
+		return cosmosIsNotNull(ref), nil, nil
 	}
 	if fieldType, known := fieldPathType(d.fields, name); known && derefType(fieldType).Kind() != reflect.String {
 		return "", nil, fmt.Errorf("wildcard matching is not supported on non-string field '%s'", name)
@@ -373,15 +388,28 @@ func isMatchAll(pattern string) bool {
 //	field:*value*   -> CONTAINS
 //	field:value     -> STRINGEQUALS
 //	field:v?l*e     -> RegexMatch
+//
+// A backslash-escaped \* or \? is a literal character, not a wildcard.
 func cosmosStringMatch(ref, pattern string) (string, []any, error) {
 	if isMatchAll(pattern) {
 		return cosmosIsNotNull(ref), nil, nil
 	}
 
-	leading := strings.HasPrefix(pattern, "*")
-	trailing := strings.HasSuffix(pattern, "*")
-	value := strings.TrimSuffix(strings.TrimPrefix(pattern, "*"), "*")
-	if !strings.ContainsAny(value, "*?") {
+	parts := parseWildcardPattern(pattern)
+	middle := parts
+	leading := len(middle) > 0 && middle[0].wildcard == '*'
+	if leading {
+		middle = middle[1:]
+	}
+	trailing := len(middle) > 0 && middle[len(middle)-1].wildcard == '*'
+	if trailing {
+		middle = middle[:len(middle)-1]
+	}
+	if len(middle) <= 1 && (len(middle) == 0 || middle[0].wildcard == 0) {
+		value := ""
+		if len(middle) == 1 {
+			value = middle[0].literal
+		}
 		switch {
 		case leading && trailing:
 			return fmt.Sprintf("CONTAINS(%s, ?, true)", ref), []any{value}, nil
@@ -396,19 +424,53 @@ func cosmosStringMatch(ref, pattern string) (string, []any, error) {
 	return fmt.Sprintf(`RegexMatch(%s, ?, "is")`, ref), []any{wildcardRegex(pattern)}, nil
 }
 
+// wildcardPart is a run of literal text or a single unescaped wildcard.
+type wildcardPart struct {
+	wildcard byte // '*' or '?'; 0 for literal text
+	literal  string
+}
+
+// parseWildcardPattern splits a Lucene wildcard pattern into literal runs and
+// unescaped * and ? wildcards. go-lucene keeps the backslash of an escape in a
+// wildcard term, so \* here is a literal asterisk.
+func parseWildcardPattern(pattern string) []wildcardPart {
+	var parts []wildcardPart
+	var literal strings.Builder
+	flush := func() {
+		if literal.Len() > 0 {
+			parts = append(parts, wildcardPart{literal: literal.String()})
+			literal.Reset()
+		}
+	}
+	for i := 0; i < len(pattern); i++ {
+		switch c := pattern[i]; {
+		case c == '\\' && i+1 < len(pattern):
+			i++
+			literal.WriteByte(pattern[i])
+		case c == '*' || c == '?':
+			flush()
+			parts = append(parts, wildcardPart{wildcard: c})
+		default:
+			literal.WriteByte(c)
+		}
+	}
+	flush()
+	return parts
+}
+
 // wildcardRegex converts a Lucene wildcard pattern to an anchored regex,
 // escaping everything else so the value can't inject regex syntax.
 func wildcardRegex(pattern string) string {
 	var b strings.Builder
 	b.WriteByte('^')
-	for _, r := range pattern {
-		switch r {
+	for _, part := range parseWildcardPattern(pattern) {
+		switch part.wildcard {
 		case '*':
 			b.WriteString(".*")
 		case '?':
 			b.WriteByte('.')
 		default:
-			b.WriteString(regexp.QuoteMeta(string(r)))
+			b.WriteString(regexp.QuoteMeta(part.literal))
 		}
 	}
 	b.WriteByte('$')

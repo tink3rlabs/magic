@@ -91,9 +91,9 @@ func (d *DynamoDBPartiQLDriver) renderNode(e *expr.Expression) (string, []any, e
 			if group, ok := e.Right.(*expr.Expression); ok && (group.Op == expr.Or || group.Op == expr.And) {
 				return d.renderGroupedArrayExpr(name, fieldType, group)
 			}
-			safe, err := escapePartiQLIdentifier(name)
+			safe, err := arrayAttributeRef(name)
 			if err != nil {
-				return "", nil, fmt.Errorf("invalid field name: %w", err)
+				return "", nil, err
 			}
 			elem, err := normalizeArrayElemValue(name, fieldType, extractLiteralValue(e.Right))
 			if err != nil {
@@ -357,9 +357,9 @@ func (d *DynamoDBPartiQLDriver) renderGroupedArrayExpr(name string, fieldType re
 }
 
 func (d *DynamoDBPartiQLDriver) renderGroupedArrayLeaf(name string, fieldType reflect.Type, v any) (string, []any, error) {
-	safe, err := escapePartiQLIdentifier(name)
+	safe, err := arrayAttributeRef(name)
 	if err != nil {
-		return "", nil, fmt.Errorf("invalid field name: %w", err)
+		return "", nil, err
 	}
 
 	if e, ok := v.(*expr.Expression); ok {
@@ -427,11 +427,25 @@ func (d *DynamoDBPartiQLDriver) resolveArrayField(in any) (string, reflect.Type,
 	if !ok || raw == "" {
 		return "", nil, false
 	}
-	info, exists := d.fields[raw]
-	if !exists || !isArrayField(info.Type) {
+	fieldType, known := fieldPathType(d.fields, raw)
+	if !known || !isArrayField(fieldType) {
 		return raw, nil, false
 	}
-	return raw, info.Type, true
+	return raw, fieldType, true
+}
+
+// arrayAttributeRef renders the attribute an array containment test reads. A
+// top-level array keeps its bare name; a sub-field such as meta.tags is a
+// quoted path, since a dotted bare name is not a valid identifier.
+func arrayAttributeRef(name string) (string, error) {
+	if strings.Contains(name, ".") {
+		return quotePartiQLPath(name)
+	}
+	safe, err := escapePartiQLIdentifier(name)
+	if err != nil {
+		return "", fmt.Errorf("invalid field name: %w", err)
+	}
+	return safe, nil
 }
 
 // RenderPartiQL renders the expression to DynamoDB PartiQL with AttributeValue parameters.
@@ -469,15 +483,19 @@ func (d *DynamoDBPartiQLDriver) RenderPartiQL(e *expr.Expression) (string, []typ
 // single-character wildcard ?) is an error rather than a query that matches
 // the wrong items.
 func (d *DynamoDBPartiQLDriver) renderScalarWildcard(name string, right any) (string, []any, error) {
-	if fieldType, known := fieldPathType(d.fields, name); known && derefType(fieldType).Kind() != reflect.String {
-		return "", nil, fmt.Errorf("wildcard matching is not supported on non-string field '%s'", name)
-	}
 	ref, err := quotePartiQLPath(name)
 	if err != nil {
 		return "", nil, err
 	}
 
 	pattern := wildcardPattern(right)
+	// field:* asks whether the field has a value, which any type can answer.
+	if isMatchAll(pattern) {
+		return fmt.Sprintf("%s IS NOT MISSING", ref), nil, nil
+	}
+	if fieldType, known := fieldPathType(d.fields, name); known && derefType(fieldType).Kind() != reflect.String {
+		return "", nil, fmt.Errorf("wildcard matching is not supported on non-string field '%s'", name)
+	}
 	if strings.Contains(pattern, "?") {
 		return "", nil, fmt.Errorf("the single-character wildcard ? is not supported on field '%s' in DynamoDB", name)
 	}

@@ -127,6 +127,10 @@ func TestCosmosDBDriver_Wildcards(t *testing.T) {
 		{"id:a?c", `RegexMatch(c["id"], @q1, "is")`, []any{"^a.c$"}},
 		{"id:a*c", `RegexMatch(c["id"], @q1, "is")`, []any{"^a.*c$"}},
 		{"id:*a*b*", `RegexMatch(c["id"], @q1, "is")`, []any{"^.*a.*b.*$"}},
+		// An escaped wildcard is a literal character.
+		{`id:fo\*bar*`, `STARTSWITH(c["id"], @q1, true)`, []any{"fo*bar"}},
+		{`id:*a\?c*`, `CONTAINS(c["id"], @q1, true)`, []any{"a?c"}},
+		{`id:a\*b?c`, `RegexMatch(c["id"], @q1, "is")`, []any{`^a\*b.c$`}},
 
 		// Array wildcards match per element, so a pattern can't span two.
 		{"tags:go*", `EXISTS(SELECT VALUE t FROM t IN c["tags"] WHERE STARTSWITH(t, @q1, true))`, []any{"go"}},
@@ -272,6 +276,10 @@ func TestWildcardRegexEscapesValue(t *testing.T) {
 		"a.b*":    `^a\.b.*$`,
 		"(x)|y*":  `^\(x\)\|y.*$`,
 		"[a-z]?$": `^\[a-z\].\$$`,
+		`a\*b*`:   `^a\*b.*$`,
+		`a\?b?`:   `^a\?b.$`,
+		`a\\b*`:   `^a\\b.*$`,
+		`a\`:      `^a\\$`,
 	}
 	for pattern, want := range tests {
 		if got := wildcardRegex(pattern); got != want {

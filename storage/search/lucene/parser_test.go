@@ -1100,7 +1100,7 @@ func TestParser_ValidateQuery(t *testing.T) {
 		},
 		{
 			name:      "query too many terms",
-			query:     strings.Repeat("name:term OR ", 50) + "name:term",
+			query:     strings.Repeat("name:term OR ", DefaultMaxTerms) + "name:term",
 			wantErr:   true,
 			wantError: []string{"too large", "terms exceeds"},
 		},
@@ -1213,17 +1213,22 @@ func TestCountTerms(t *testing.T) {
 		{
 			name:  "multiple terms",
 			query: "name:john AND email:test",
-			want:  3, // name:john, AND (counted before skip), email:test
+			want:  2,
 		},
 		{
 			name:  "quoted phrase",
 			query: `name:"john doe"`,
-			want:  2, // name: and "john doe" (quotes counted separately)
+			want:  1,
 		},
 		{
 			name:  "range query",
 			query: "age:[25 TO 65]",
-			want:  2, // age: and range content
+			want:  1,
+		},
+		{
+			name:  "open range",
+			query: "age:{* TO 65} AND name:x",
+			want:  2,
 		},
 		{
 			name:  "implicit search",
@@ -1238,12 +1243,52 @@ func TestCountTerms(t *testing.T) {
 		{
 			name:  "operators not counted",
 			query: "name:john AND email:test OR status:active",
-			want:  5, // name:john, AND, email:test, OR, status:active
+			want:  3,
+		},
+		{
+			name:  "lowercase operators not counted",
+			query: "name:john and email:test or not status:active",
+			want:  3,
 		},
 		{
 			name:  "parentheses not counted",
 			query: "(name:john OR email:test)",
-			want:  3, // name:john, OR, email:test
+			want:  2,
+		},
+		{
+			name:  "grouped values count each value",
+			query: "status:(open OR closed OR pending)",
+			want:  3,
+		},
+		{
+			name:  "negated group",
+			query: "-(name:a OR name:b) +name:c",
+			want:  3,
+		},
+		{
+			name:  "prefixes stay on their term",
+			query: "-name:a +name:b !name:c",
+			want:  3,
+		},
+		{
+			name:  "tabs and newlines separate terms",
+			query: "name:a\tOR\tname:b\nOR\nname:c",
+			want:  3,
+		},
+		{
+			name:  "escaped space stays in the term",
+			query: `name:john\ doe email:x`,
+			want:  2,
+		},
+		{
+			name:  "operator words inside a phrase are not operators",
+			query: `name:"rock AND roll"`,
+			want:  1,
+		},
+		{
+			name:  "operator as a field value is a term",
+			query: "name:AND",
+			want:  1,
 		},
 	}
 

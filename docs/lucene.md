@@ -302,6 +302,8 @@ func (h *TasksHandler) List(w http.ResponseWriter, r *http.Request) error {
 | `MaxDepth`        | 20          | Stack overflow from deeply nested parens.      |
 | `MaxTerms`        | 100         | CPU exhaustion from many-term queries.         |
 
+`MaxTerms` counts search terms as written: `name:foo`, `"a quoted phrase"` and `amount:[1 TO 5]` are one term each, and every value inside `status:(a OR b)` counts. The boolean operators `AND`, `OR` and `NOT` (in any case) are not terms, and any whitespace, including tabs and newlines, separates terms.
+
 ```go title="parser.go"
 parser, err := lucene.NewParser(Task{}, &lucene.ParserConfig{
     MaxQueryLength: 2000,
@@ -356,13 +358,13 @@ The DynamoDB driver is intentionally narrower than the SQL driver — PartiQL ha
 | `field:*` | `"field" IS NOT MISSING` |
 | `labels.team:core` | `"labels"."team" = ?` |
 
-Values are bound as the attribute type the field is stored as: `N` for integer, unsigned and float fields, `BOOL` for booleans, and `S` for everything else, including `time.Time`. A value that doesn't fit the field, such as `amount:abc` on an `int`, is a parse error. This applies to sub-fields too: `meta.count:5` binds an `N` when `meta` is a struct with an `int` field `count`, or a `map[string]int`. A key under `map[string]any` has no type in the model, so it binds as `S`.
+Values are bound as the attribute type the field is stored as: `N` for integer, unsigned and float fields, `BOOL` for booleans, and `S` for everything else, including `time.Time`. A value that doesn't fit the field, such as `amount:abc` on an `int`, is a parse error. This applies to sub-fields too: `meta.count:5` binds an `N` when `meta` is a struct with an `int` field `count`, or a `map[string]int`. A key under `map[string]any` has no type in the model, so it binds as `S`. Field names follow `encoding/json`: fields of an untagged embedded struct are reached under their own names, and a field tagged `,string` binds as `S`.
 
-Wildcards work on string fields only, and only in the two forms PartiQL can express. Ends-with (`*foo`), a wildcard inside the value (`fo*o`) and the single-character wildcard `?` return a parse error rather than matching the wrong items. `time.Time` is stored as a string attribute, but a wildcard on it is still rejected; use a range instead (`created_at:[2026-01-01 TO 2026-02-01]`).
+The bare `field:*` is an existence check and works on any field type. Other wildcards work on string fields only, and only in the two forms PartiQL can express. Ends-with (`*foo`), a wildcard inside the value (`fo*o`) and the single-character wildcard `?` return a parse error rather than matching the wrong items. `time.Time` is stored as a string attribute, but a wildcard on it is still rejected; use a range instead (`created_at:[2026-01-01 TO 2026-02-01]`).
 
 `DynamoDBAdapter.Search` returns every parse error, including an unknown field, as `*errors.BadRequest`, so handlers can map it to HTTP 400 without checking for `*lucene.InvalidFieldError`.
 
-[Array fields](#array-multi-valued-fields) render as `contains(tags, ?)`, one per value, so `tags:(a OR b)` becomes `(contains(tags, ?) OR contains(tags, ?))` and `NOT tags:a` becomes `NOT (contains(tags, ?))`. Wildcards, ordering operators (`>`, `<`, `>=`, `<=`) and ranges on an array field are rejected with a parse error naming the field: PartiQL's `contains()` tests element membership rather than substrings, and a list attribute has no ordering.
+[Array fields](#array-multi-valued-fields), including arrays inside a struct (`meta.tags:go` renders `contains("meta"."tags", ?)`), render as `contains(tags, ?)`, one per value, so `tags:(a OR b)` becomes `(contains(tags, ?) OR contains(tags, ?))` and `NOT tags:a` becomes `NOT (contains(tags, ?))`. Wildcards, ordering operators (`>`, `<`, `>=`, `<=`) and ranges on an array field are rejected with a parse error naming the field: PartiQL's `contains()` tests element membership rather than substrings, and a list attribute has no ordering.
 
 ## CosmosDB
 
@@ -387,20 +389,21 @@ The result is the condition of a Cosmos DB for NoSQL query whose documents are a
 | `name:*foo` | `ENDSWITH(c["name"], @q1, true)` |
 | `name:*foo*` | `CONTAINS(c["name"], @q1, true)` |
 | `name:f?o*` | `RegexMatch(c["name"], @q1, "is")` with the anchored, escaped pattern `^f.o.*$` |
+| `name:fo\*o*` | `STARTSWITH(c["name"], @q1, true)` with `fo*o` (an escaped `*` or `?` is a literal character) |
 | `NOT status:closed` | `IIF(c["status"] = @q1, false, true)` |
 | `labels.team:core` | `c["labels"]["team"] = @q1` |
 | `tags:golang` | `ARRAY_CONTAINS(c["tags"], @q1)` |
 | `tags:go*` | `EXISTS(SELECT VALUE t FROM t IN c["tags"] WHERE STARTSWITH(t, @q1, true))` |
 
-Cosmos compares strictly by type, so values are bound as the JSON type the field is stored as: numbers for integer, unsigned and float fields, booleans for `bool`, and strings for everything else, including `time.Time`. A value that doesn't fit the field, such as `amount:abc` on an `int`, is a parse error. Sub-fields follow the same rule: `meta.count:5` binds the number 5 when `meta` is a struct with an `int` field `count`, or a `map[string]int`. A key under `map[string]any` has no type in the model, so it binds as a string.
+Cosmos compares strictly by type, so values are bound as the JSON type the field is stored as: numbers for integer, unsigned and float fields, booleans for `bool`, and strings for everything else, including `time.Time`. A value that doesn't fit the field, such as `amount:abc` on an `int`, is a parse error. Sub-fields follow the same rule: `meta.count:5` binds the number 5 when `meta` is a struct with an `int` field `count`, or a `map[string]int`. A key under `map[string]any` has no type in the model, so it binds as a string. Field names follow `encoding/json`: fields of an untagged embedded struct are reached under their own names, and a field tagged `,string`, such as `json:"count,string"`, binds its value as a string because that is how it is stored. A `float32` field binds a `float32`, so `ratio:0.1` matches the stored `0.1`.
 
-Wildcards are case-insensitive, as on the SQL adapter, and work on string fields and string arrays. Fuzzy search (`~`) and boosts (`^`) return a parse error.
+Wildcards are case-insensitive, as on the SQL adapter, and work on string fields and string arrays, including arrays inside a struct (`meta.tags:go*`). A bare `field:*` is an existence check and works on any field type; other wildcards on a non-string field are a parse error. Fuzzy search (`~`) and boosts (`^`) return a parse error.
 
 A null check matches both an explicit `null` and a missing property, the same documents SQL's `IS NULL` finds. Negation uses `IIF` rather than `NOT`: a comparison against a missing property is undefined in Cosmos, and `NOT undefined` drops the document, so `-status:closed` would otherwise skip every document without a `status`.
 
 `CosmosDBAdapter.Search` returns every parse error as `*errors.BadRequest`, and ANDs the condition with the partition key condition when `pk_field` and `pk_value` are passed. Two cost notes:
 
-- Without a partition key the query fans out to every partition. `CONTAINS`, `ENDSWITH`, `RegexMatch` and negations can't use the index efficiently, so an implicit search (`foo`, which becomes `*foo*` on every string field) scans the container. To bound that cost, a search without `pk_field`/`pk_value` may have at most 20 terms instead of the parser's default 100; a larger query is a `*errors.BadRequest`. The limit counts the terms as written, before implicit search expands each bare word across the string fields.
+- Without a partition key the query fans out to every partition. `CONTAINS`, `ENDSWITH`, `RegexMatch` and negations can't use the index efficiently, so an implicit search (`foo`, which becomes `*foo*` on every string field) scans the container. To bound that cost, a search without `pk_field`/`pk_value` may have at most 20 terms instead of the parser's default 100; a larger query is a `*errors.BadRequest`. The limit counts terms the same way as [`MaxTerms`](#safety-limits), so `AND`, `OR` and `NOT` don't count, and it applies before implicit search expands each bare word across the string fields.
 - Sorting on one property while filtering on another can need a [composite index](https://learn.microsoft.com/azure/cosmos-db/index-policy#composite-indexes) in the container's indexing policy.
 
 ## Full operator reference

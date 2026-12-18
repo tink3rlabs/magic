@@ -969,21 +969,19 @@ func (s *CosmosDBAdapter) executePaginatedQuery(
 	}
 
 	// Process results
-	var results []json.RawMessage
+	results := []json.RawMessage{}
 	for _, item := range page.Items {
 		results = append(results, json.RawMessage(item))
 	}
 
-	// Unmarshal results
-	if len(results) > 0 {
-		resultsJSON, err := json.Marshal(results)
-		if err != nil {
-			return "", fmt.Errorf("failed to marshal results: %v", err)
-		}
-		err = json.Unmarshal(resultsJSON, dest)
-		if err != nil {
-			return "", fmt.Errorf("failed to unmarshal results: %v", err)
-		}
+	// Unmarshal even an empty page, so a reused dest doesn't keep the rows of
+	// an earlier page.
+	resultsJSON, err := json.Marshal(results)
+	if err != nil {
+		return "", fmt.Errorf("failed to marshal results: %v", err)
+	}
+	if err := json.Unmarshal(resultsJSON, dest); err != nil {
+		return "", fmt.Errorf("failed to unmarshal results: %v", err)
 	}
 
 	// Return continuation token for next page

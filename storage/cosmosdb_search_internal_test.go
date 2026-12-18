@@ -207,6 +207,45 @@ func TestCosmosDBSearchLimitsTermsAcrossPartitions(t *testing.T) {
 	}
 }
 
+// The limit counts search terms, not boolean operators, and any whitespace
+// separates terms.
+func TestCosmosDBSearchTermLimitCountsTerms(t *testing.T) {
+	var sent []cosmosSentQuery
+	s := newCosmosSearchAdapter(t, `[]`, &sent)
+	var page []cosmosSampleItem
+
+	values := make([]string, cosmosCrossPartitionMaxTerms)
+	for i := range values {
+		values[i] = fmt.Sprintf("name:v%d", i)
+	}
+	if _, err := s.SearchContext(context.Background(), &page, "id", strings.Join(values, " OR "), 10, ""); err != nil {
+		t.Fatalf("%d OR'ed terms: %v", cosmosCrossPartitionMaxTerms, err)
+	}
+
+	tabbed := strings.ReplaceAll(cosmosSearchWords(cosmosCrossPartitionMaxTerms+1), " ", "\t")
+	_, err := s.SearchContext(context.Background(), &page, "id", tabbed, 10, "")
+	var badRequest *serviceErrors.BadRequest
+	if !errors.As(err, &badRequest) {
+		t.Fatalf("tab-separated search over the limit error = %v (%T); want *errors.BadRequest", err, err)
+	}
+	if len(sent) != 1 {
+		t.Fatalf("sent %d queries; want only the OR'ed one", len(sent))
+	}
+}
+
+// A page with no results must not leave a previous page's rows in dest.
+func TestCosmosDBSearchEmptyPageClearsDestination(t *testing.T) {
+	var sent []cosmosSentQuery
+	s := newCosmosSearchAdapter(t, `[]`, &sent)
+	page := []cosmosSampleItem{{Id: "stale"}}
+	if _, err := s.SearchContext(context.Background(), &page, "id", "name:alpha", 10, ""); err != nil {
+		t.Fatalf("SearchContext: %v", err)
+	}
+	if len(page) != 0 {
+		t.Fatalf("page = %+v; want empty", page)
+	}
+}
+
 func TestCosmosDBSearchRejectsIncompletePartitionKey(t *testing.T) {
 	var sent []cosmosSentQuery
 	s := newCosmosSearchAdapter(t, `[]`, &sent)

@@ -91,9 +91,9 @@ func (d *DynamoDBPartiQLDriver) renderNode(e *expr.Expression) (string, []any, e
 			if group, ok := e.Right.(*expr.Expression); ok && (group.Op == expr.Or || group.Op == expr.And) {
 				return d.renderGroupedArrayExpr(name, fieldType, group)
 			}
-			safe, err := escapePartiQLIdentifier(name)
+			safe, err := arrayAttributeRef(name)
 			if err != nil {
-				return "", nil, fmt.Errorf("invalid field name: %w", err)
+				return "", nil, err
 			}
 			elem, err := normalizeArrayElemValue(name, fieldType, extractLiteralValue(e.Right))
 			if err != nil {
@@ -113,7 +113,16 @@ func (d *DynamoDBPartiQLDriver) renderNode(e *expr.Expression) (string, []any, e
 		}
 	case expr.Wild, expr.Like:
 		if isArray {
-			return "", nil, errArrayWildcardUnsupported(name)
+			// field:* asks whether the array is present, which PartiQL can
+			// answer without matching elements.
+			if !isMatchAll(wildcardPattern(e.Right)) {
+				return "", nil, errArrayWildcardUnsupported(name)
+			}
+			safe, err := arrayAttributeRef(name)
+			if err != nil {
+				return "", nil, err
+			}
+			return fmt.Sprintf("%s IS NOT MISSING", safe), nil, nil
 		}
 		if name != "" {
 			return d.renderScalarWildcard(name, e.Right)
@@ -303,14 +312,15 @@ func rangeBound(bound any) (raw string, open bool, err error) {
 
 // scalarParam converts raw into the attribute type the field is stored as:
 // N for numeric fields, BOOL for booleans and S for everything else,
-// including time.Time, which the SDK marshals as an RFC 3339 string. A field
-// that isn't in the model, such as a nested path, is bound as S.
+// including time.Time, which the SDK marshals as an RFC 3339 string. A path
+// whose type the model doesn't pin down, such as a key under map[string]any,
+// is bound as S.
 func (d *DynamoDBPartiQLDriver) scalarParam(name, raw string) (types.AttributeValue, error) {
-	info, known := d.fields[name]
+	fieldType, known := fieldPathType(d.fields, name, dynamoDBStringOption)
 	if !known {
 		return &types.AttributeValueMemberS{Value: raw}, nil
 	}
-	elem, err := normalizeScalarValue(name, info.Type, raw)
+	elem, err := normalizeScalarValue(name, fieldType, raw)
 	if err != nil {
 		return nil, err
 	}
@@ -356,9 +366,9 @@ func (d *DynamoDBPartiQLDriver) renderGroupedArrayExpr(name string, fieldType re
 }
 
 func (d *DynamoDBPartiQLDriver) renderGroupedArrayLeaf(name string, fieldType reflect.Type, v any) (string, []any, error) {
-	safe, err := escapePartiQLIdentifier(name)
+	safe, err := arrayAttributeRef(name)
 	if err != nil {
-		return "", nil, fmt.Errorf("invalid field name: %w", err)
+		return "", nil, err
 	}
 
 	if e, ok := v.(*expr.Expression); ok {
@@ -426,11 +436,25 @@ func (d *DynamoDBPartiQLDriver) resolveArrayField(in any) (string, reflect.Type,
 	if !ok || raw == "" {
 		return "", nil, false
 	}
-	info, exists := d.fields[raw]
-	if !exists || !isArrayField(info.Type) {
+	fieldType, known := fieldPathType(d.fields, raw, dynamoDBStringOption)
+	if !known || !isArrayField(fieldType) {
 		return raw, nil, false
 	}
-	return raw, info.Type, true
+	return raw, fieldType, true
+}
+
+// arrayAttributeRef renders the attribute an array containment test reads. A
+// top-level array keeps its bare name; a sub-field such as meta.tags is a
+// quoted path, since a dotted bare name is not a valid identifier.
+func arrayAttributeRef(name string) (string, error) {
+	if strings.Contains(name, ".") {
+		return quotePartiQLPath(name)
+	}
+	safe, err := escapePartiQLIdentifier(name)
+	if err != nil {
+		return "", fmt.Errorf("invalid field name: %w", err)
+	}
+	return safe, nil
 }
 
 // RenderPartiQL renders the expression to DynamoDB PartiQL with AttributeValue parameters.
@@ -468,15 +492,19 @@ func (d *DynamoDBPartiQLDriver) RenderPartiQL(e *expr.Expression) (string, []typ
 // single-character wildcard ?) is an error rather than a query that matches
 // the wrong items.
 func (d *DynamoDBPartiQLDriver) renderScalarWildcard(name string, right any) (string, []any, error) {
-	if info, known := d.fields[name]; known && derefType(info.Type).Kind() != reflect.String {
-		return "", nil, fmt.Errorf("wildcard matching is not supported on non-string field '%s'", name)
-	}
 	ref, err := quotePartiQLPath(name)
 	if err != nil {
 		return "", nil, err
 	}
 
 	pattern := wildcardPattern(right)
+	// field:* asks whether the field has a value, which any type can answer.
+	if isMatchAll(pattern) {
+		return fmt.Sprintf("%s IS NOT MISSING", ref), nil, nil
+	}
+	if fieldType, known := fieldPathType(d.fields, name, dynamoDBStringOption); known && derefType(fieldType).Kind() != reflect.String {
+		return "", nil, fmt.Errorf("wildcard matching is not supported on non-string field '%s'", name)
+	}
 	if strings.Contains(pattern, "?") {
 		return "", nil, fmt.Errorf("the single-character wildcard ? is not supported on field '%s' in DynamoDB", name)
 	}

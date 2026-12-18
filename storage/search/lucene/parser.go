@@ -3,15 +3,15 @@ package lucene
 import (
 	"errors"
 	"fmt"
-	"log/slog"
-	"reflect"
-	"regexp"
-	"strings"
-
+	"github.com/Azure/azure-sdk-for-go/sdk/data/azcosmos"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	lucene "github.com/grindlemire/go-lucene"
 	"github.com/grindlemire/go-lucene/pkg/lucene/expr"
 	"gorm.io/gorm/schema"
+	"log/slog"
+	"reflect"
+	"regexp"
+	"strings"
 )
 
 // Safety limits for query parsing
@@ -35,6 +35,7 @@ type FieldInfo struct {
 	NoColumn       bool         // No SQL column backs the field (gorm:"-"); excluded from SQL queries only
 	Type           reflect.Type // For validation only
 	ImplicitSearch bool         // Whether this field is included in unfielded/implicit queries
+	StringOption   bool         // json ",string" option; whether it makes the stored value a string depends on the backend's encoder
 }
 
 // Parser provides Lucene query parsing with security limits.
@@ -135,10 +136,7 @@ func extractFields(model any) ([]FieldInfo, error) {
 			continue
 		}
 
-		// Strip options from json tag (e.g., "name,omitempty" -> "name")
-		if commaIdx := strings.Index(jsonTag, ","); commaIdx != -1 {
-			jsonTag = jsonTag[:commaIdx]
-		}
+		jsonTag, jsonOptions, _ := strings.Cut(jsonTag, ",")
 
 		gormTag := schema.ParseTagSetting(field.Tag.Get("gorm"), ";")
 		ignore := strings.ToLower(strings.TrimSpace(gormTag["-"]))
@@ -152,6 +150,7 @@ func extractFields(model any) ([]FieldInfo, error) {
 			NoColumn:       ignore == "-" || ignore == "all",
 			Type:           field.Type,
 			ImplicitSearch: implicitSearch,
+			StringOption:   hasStringOption(jsonOptions),
 		})
 	}
 
@@ -225,6 +224,177 @@ func isArrayField(t reflect.Type) bool {
 
 	// []byte is a scalar blob, not a collection of values.
 	return t.Elem().Kind() != reflect.Uint8
+}
+
+// fieldPathType returns the Go type a field path refers to: the field's own
+// type for a plain name, and for a dotted path such as meta.count the type
+// reached by following struct fields by json tag and map values by the map's
+// value type. ok is false when the path can't be resolved to a concrete type,
+// such as a key under map[string]any, and the caller treats the value as text.
+//
+// A field tagged ",string" resolves to string when stringOption says the
+// backend's encoder stores it as a string, since that is how it is stored.
+func fieldPathType(fields map[string]FieldInfo, name string, stringOption stringOptionRule) (t reflect.Type, ok bool) {
+	segments := strings.Split(name, ".")
+	info, known := fields[segments[0]]
+	if !known || info.Type == nil {
+		return nil, false
+	}
+	t = info.Type
+	tagged := info.StringOption
+	for _, segment := range segments[1:] {
+		for t.Kind() == reflect.Pointer {
+			t = t.Elem()
+		}
+		switch t.Kind() {
+		case reflect.Struct:
+			field, found := jsonStructField(t, segment)
+			if !found {
+				return nil, false
+			}
+			t = field.Type
+			_, options, _ := strings.Cut(field.Tag.Get("json"), ",")
+			tagged = hasStringOption(options)
+		case reflect.Map:
+			if t.Key().Kind() != reflect.String {
+				return nil, false
+			}
+			t = t.Elem()
+			tagged = false
+		default:
+			return nil, false
+		}
+	}
+	if t.Kind() == reflect.Interface {
+		return nil, false
+	}
+	if tagged && stringOption(t) {
+		return reflect.TypeOf(""), true
+	}
+	return t, true
+}
+
+// hasStringOption reports whether json tag options include ",string".
+func hasStringOption(options string) bool {
+	for option := range strings.SplitSeq(options, ",") {
+		if option == "string" {
+			return true
+		}
+	}
+	return false
+}
+
+// stringOptionRule reports whether a backend's encoder stores a field of type
+// t tagged ",string" as a string. Each encoder applies the option differently.
+type stringOptionRule func(t reflect.Type) bool
+
+// jsonStringOption is encoding/json's rule, used for Cosmos documents: the
+// option applies to booleans and numbers, behind at most one unnamed pointer.
+func jsonStringOption(t reflect.Type) bool {
+	if t.Name() == "" && t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	return t.Kind() == reflect.Bool || isNumberKind(t.Kind())
+}
+
+// dynamoDBStringOption is the attributevalue encoder's rule: the option
+// applies to numbers only, behind any number of pointers, and a boolean is
+// still stored as BOOL.
+func dynamoDBStringOption(t reflect.Type) bool {
+	for t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	return isNumberKind(t.Kind())
+}
+
+func isNumberKind(k reflect.Kind) bool {
+	switch k {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64,
+		reflect.Float32, reflect.Float64:
+		return true
+	}
+	return false
+}
+
+// jsonStructField finds the field of struct type t that encoding/json writes
+// under name, following its encoding rules: a field is named by its json tag
+// or, with no tag name, its Go name; the exported fields of an untagged
+// embedded struct, or pointer to one, are promoted even when the embedded type
+// is unexported; and a shallower field hides deeper ones. Two candidates at the
+// same depth leave the name unresolved, unless exactly one of them is tagged,
+// since encoding/json writes neither of them in that case.
+func jsonStructField(t reflect.Type, name string) (reflect.StructField, bool) {
+	level := []reflect.Type{t}
+	visited := map[reflect.Type]bool{}
+	for len(level) > 0 {
+		var matches []reflect.StructField
+		var next []reflect.Type
+		for _, st := range level {
+			if visited[st] {
+				continue
+			}
+			for i := 0; i < st.NumField(); i++ {
+				field := st.Field(i)
+				tag := field.Tag.Get("json")
+				if tag == "-" {
+					continue
+				}
+				tagName, _, _ := strings.Cut(tag, ",")
+				if field.Anonymous && tagName == "" {
+					embedded := field.Type
+					if embedded.Kind() == reflect.Pointer {
+						embedded = embedded.Elem()
+					}
+					if embedded.Kind() == reflect.Struct {
+						next = append(next, embedded)
+						continue
+					}
+				}
+				if !field.IsExported() {
+					continue
+				}
+				if tagName == "" {
+					tagName = field.Name
+				}
+				if tagName == name {
+					matches = append(matches, field)
+				}
+			}
+		}
+		// A type embedded twice at one depth is scanned twice, so its fields
+		// conflict with each other as they do in encoding/json. Marking only
+		// after the level still stops embedding cycles.
+		for _, st := range level {
+			visited[st] = true
+		}
+		if field, ok := dominantJSONField(matches); ok {
+			return field, true
+		}
+		if len(matches) > 0 {
+			return reflect.StructField{}, false
+		}
+		level = next
+	}
+	return reflect.StructField{}, false
+}
+
+// dominantJSONField picks the field encoding/json writes among same-depth
+// candidates for one name: the only one, or the only tagged one.
+func dominantJSONField(matches []reflect.StructField) (reflect.StructField, bool) {
+	if len(matches) == 1 {
+		return matches[0], true
+	}
+	var tagged []reflect.StructField
+	for _, field := range matches {
+		if tagName, _, _ := strings.Cut(field.Tag.Get("json"), ","); tagName != "" {
+			tagged = append(tagged, field)
+		}
+	}
+	if len(tagged) == 1 {
+		return tagged[0], true
+	}
+	return reflect.StructField{}, false
 }
 
 // Precompiled regex for performance - matches Lucene operators and special syntax
@@ -355,6 +525,22 @@ func (p *Parser) ParseToDynamoDBPartiQL(query string) (string, []types.Attribute
 	return partiql, attrs, nil
 }
 
+// ParseToCosmosSQL parses a Lucene query and converts it to the condition of a
+// Cosmos DB for NoSQL query whose documents are aliased as c, with @q1, @q2,
+// ... parameters. Creates a CosmosDB driver on-demand for rendering.
+func (p *Parser) ParseToCosmosSQL(query string) (string, []azcosmos.QueryParameter, error) {
+	e, err := p.parseQueryCommon(query, "CosmosDB SQL")
+	if err != nil {
+		return "", nil, err
+	}
+
+	driver, err := NewCosmosDBDriver(p.Fields)
+	if err != nil {
+		return "", nil, err
+	}
+	return driver.RenderCosmosSQL(e)
+}
+
 func (p *Parser) validateQuery(query string) error {
 	var errs []error
 
@@ -413,107 +599,92 @@ func calculateNestingDepth(query string) int {
 	return maxDepth
 }
 
-// countTerms counts search terms in a query.
-// Terms include field:value pairs, implicit terms, and quoted phrases.
-// Operators (AND, OR, NOT) and parentheses are excluded.
+// countTerms counts the search terms in a query: field:value pairs, bare
+// words, quoted phrases, ranges, and each value in a grouped list such as
+// field:(a OR b). Boolean operators, prefixes and parentheses are not terms.
+//
+// Terms are separated by the characters go-lucene's lexer separates them by,
+// so a query can't get past MaxTerms by joining its clauses with tabs,
+// newlines, commas or semicolons. All of them are ASCII, so scanning bytes
+// can't split a multibyte character.
 func countTerms(query string) int {
-	if query == "" {
-		return 0
-	}
-
 	terms := 0
-	inQuotes := false
+	var token strings.Builder
+	var quote byte
 	inRange := false
-	currentTerm := false
+
+	flush := func() {
+		if t := token.String(); t != "" && !isBooleanOperatorToken(t) {
+			terms++
+		}
+		token.Reset()
+	}
 
 	for i := 0; i < len(query); i++ {
 		c := query[i]
-
-		if c == '\\' && i+1 < len(query) {
+		switch {
+		case c == '\\' && i+1 < len(query):
+			token.WriteByte(c)
+			token.WriteByte(query[i+1])
 			i++
-			currentTerm = true
-			continue
-		}
-
-		if c == '"' {
-			if !inQuotes {
-				if currentTerm {
-					terms++
-				}
-				currentTerm = true
+		case quote != 0:
+			if c == quote {
+				quote = 0
+			}
+			token.WriteByte(c)
+		case c == '"' || c == '\'':
+			// A quote inside a word ends the word and starts a phrase.
+			if !opensValue(token.String()) {
+				flush()
+			}
+			quote = c
+			token.WriteByte(c)
+		case c == '[' || c == '{':
+			inRange = true
+			token.WriteByte(c)
+		case c == ']' || c == '}':
+			inRange = false
+			token.WriteByte(c)
+		case inRange:
+			token.WriteByte(c)
+		case c == '(':
+			// A field name or prefix opening a group ("field:(", "-(") is not a
+			// term itself; the values inside are.
+			if t := token.String(); t != "" && opensValue(t) {
+				token.Reset()
 			} else {
-				if currentTerm {
-					terms++
-					currentTerm = false
-				}
+				flush()
 			}
-			inQuotes = !inQuotes
-			continue
+		case c == ')' || isTermSeparator(c):
+			flush()
+		default:
+			token.WriteByte(c)
 		}
-
-		if !inQuotes {
-			if c == '[' || c == '{' {
-				inRange = true
-				if currentTerm {
-					terms++
-					currentTerm = false
-				}
-				continue
-			}
-			if c == ']' || c == '}' {
-				inRange = false
-				if currentTerm {
-					terms++
-					currentTerm = false
-				}
-				continue
-			}
-		}
-
-		if c == ' ' && !inQuotes && !inRange {
-			if currentTerm {
-				terms++
-				currentTerm = false
-			}
-			continue
-		}
-
-		if !inQuotes && !inRange && (c == '(' || c == ')') {
-			if currentTerm {
-				terms++
-				currentTerm = false
-			}
-			continue
-		}
-
-		if !inQuotes && !inRange && currentTerm {
-			remaining := query[i:]
-			if strings.HasPrefix(remaining, "AND ") || strings.HasPrefix(remaining, "OR ") ||
-				strings.HasPrefix(remaining, "NOT ") || strings.HasPrefix(remaining, "and ") ||
-				strings.HasPrefix(remaining, "or ") || strings.HasPrefix(remaining, "not ") {
-				terms++
-				currentTerm = false
-				if len(remaining) >= 3 && (remaining[0] == 'A' || remaining[0] == 'a') {
-					i += 3
-					continue
-				}
-				if len(remaining) >= 3 && (remaining[0] == 'N' || remaining[0] == 'n') {
-					i += 3
-					continue
-				}
-				i += 2
-				continue
-			}
-		}
-
-		currentTerm = true
 	}
-
-	if currentTerm {
-		terms++
-	}
+	flush()
 
 	return terms
+}
+
+// opensValue reports whether token is empty or only a field name or prefix
+// ("field:", "-", "+", "!") waiting for the value that follows it.
+func opensValue(token string) bool {
+	return token == "" || token == "+" || token == "-" || token == "!" || strings.HasSuffix(token, ":")
+}
+
+// isTermSeparator reports whether go-lucene's lexer separates terms on c.
+func isTermSeparator(c byte) bool {
+	switch c {
+	case ' ', '\t', '\r', '\n', ',', ';':
+		return true
+	}
+	return false
+}
+
+// isBooleanOperatorToken reports whether a whitespace-separated token is a
+// boolean operator. go-lucene accepts AND, OR and NOT in any case.
+func isBooleanOperatorToken(token string) bool {
+	return strings.EqualFold(token, "AND") || strings.EqualFold(token, "OR") || strings.EqualFold(token, "NOT")
 }
 
 // ValidateFields returns InvalidFieldError if the query references non-existent fields.
